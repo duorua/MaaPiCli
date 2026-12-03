@@ -20,14 +20,18 @@
 #include <unistd.h>
 #endif
 
+#include "HotkeyMap.h"
 #include "MaaFramework/Utility/MaaBuffer.h"
 #include "MaaToolkit/AdbDevice/MaaToolkitAdbDevice.h"
 #include "MaaToolkit/DesktopWindow/MaaToolkitDesktopWindow.h"
+#include "MaaToolkit/IOSDevice/MaaToolkitIOSDevice.h"
 #include "MaaUtils/Encoding.h"
 #include "MaaUtils/Logger.h"
 #include "MaaUtils/Platform.h"
 #include "ProjectInterface/Parser.h"
 #include "ProjectInterface/Runner.h"
+#include "TerminalText.h"
+#include "TextFile.h"
 #include "input.h"
 
 #if defined(__APPLE__)
@@ -196,6 +200,13 @@ bool restart_self_as_admin()
     return ret > kShellExecuteSuccessThreshold;
 }
 #endif
+
+const MAA_PROJECT_INTERFACE_NS::Configuration::Option*
+    find_config_option(const std::vector<MAA_PROJECT_INTERFACE_NS::Configuration::Option>& options, const std::string& name)
+{
+    auto iter = std::ranges::find(options, name, std::mem_fn(&MAA_PROJECT_INTERFACE_NS::Configuration::Option::name));
+    return iter == options.end() ? nullptr : &(*iter);
+}
 } // namespace
 
 Interactor::Interactor(std::filesystem::path user_path)
@@ -236,6 +247,9 @@ bool Interactor::interact()
     while (true) {
         print_config();
         const auto status = interact_once();
+        if (status == ActionStatus::Failed) {
+            return false;
+        }
         if (status == ActionStatus::Aborted || status == ActionStatus::Exit) {
             return true;
         }
@@ -288,6 +302,13 @@ Interactor::ElevationResult Interactor::check_and_elevate_if_needed()
 
 bool Interactor::run()
 {
+    using namespace MAA_PROJECT_INTERFACE_NS;
+
+    // Configuration saves reload persisted fields without the derived controller type.
+    if (const auto* controller = find_current_controller()) {
+        config_.configuration().controller.type = controller->type;
+    }
+
     auto elevation_result = check_and_elevate_if_needed();
     if (elevation_result == ElevationResult::Failed) {
         return false;
@@ -313,7 +334,8 @@ bool Interactor::run()
     if (!ensure_pretask_options()) {
         return false;
     }
-    if (!save_config()) {
+    const bool is_macos = config_.configuration().controller.type == InterfaceData::Controller::Type::MacOS;
+    if (!is_macos && !save_config()) {
         return false;
     }
 
@@ -323,7 +345,22 @@ bool Interactor::run()
         return false;
     }
 
-    bool ret = MAA_PROJECT_INTERFACE_NS::Runner::run(runtime.value());
+    if (is_macos) {
+        if (!Runner::run_pretasks(runtime->pretask)) {
+            return false;
+        }
+        // Resolve windows after pretasks, and do not execute those pretasks again in Runner.
+        runtime->pretask.clear();
+        if (!check_macos_window()) {
+            return false;
+        }
+        std::get<RuntimeParam::MacOSParam>(runtime->controller_param).window_id = config_.configuration().macos.window_id;
+        if (!save_config()) {
+            return false;
+        }
+    }
+
+    bool ret = Runner::run(runtime.value());
 
     if (!ret) {
         std::cout << "### Failed to run tasks ###\n\n";
@@ -352,6 +389,11 @@ void Interactor::print_config()
         std::cout << MAA_NS::utf8_to_crt(
             std::format("\t\t{}\n\t\t{}\n", config_.configuration().adb.adb_path, config_.configuration().adb.address));
         break;
+    case InterfaceData::Controller::Type::IOS: {
+        const auto& ios = config_.configuration().ios;
+        std::cout << MAA_NS::utf8_to_crt(
+            std::format("\t\tUDID: {}\n\t\tScreencap: {}\n", ios.udid.empty() ? "(not configured)" : ios.udid, ios.screencap));
+    } break;
     case InterfaceData::Controller::Type::Win32:
         if (config_.configuration().win32.hwnd) {
             std::cout << MAA_NS::utf8_to_crt(std::format("\t\t{}\n", format_win32_config(config_.configuration().win32)));
@@ -433,6 +475,13 @@ void Interactor::print_config()
                 for (const auto& [key, val] : opt.inputs) {
                     std::cout << "\t\t" << MAA_NS::utf8_to_crt(key) << ": " << MAA_NS::utf8_to_crt(display_input_value(opt.name, key, val))
                               << "\n";
+                }
+            }
+            else if (!opt.hotkeys.empty()) {
+                std::cout << "\t" << MAA_NS::utf8_to_crt(MaaPiCliTerminal::sanitize(opt.name)) << ":\n";
+                for (const auto& [key, val] : opt.hotkeys) {
+                    std::cout << "\t\t" << MAA_NS::utf8_to_crt(MaaPiCliTerminal::sanitize(key)) << ": "
+                              << MAA_NS::utf8_to_crt(MaaPiCliTerminal::sanitize(val)) << "\n";
                 }
             }
         }
@@ -609,7 +658,10 @@ Interactor::ActionStatus Interactor::interact_once()
         return action_status(add_task());
     case 4:
         edit_task();
-        return input_aborted_ ? ActionStatus::Aborted : ActionStatus::Complete;
+        if (!save_config()) {
+            return ActionStatus::Failed;
+        }
+        return input_aborted_ ? ActionStatus::Aborted : ActionStatus::Incomplete;
     case 5:
         return action_status(move_task());
     case 6:
@@ -692,6 +744,9 @@ bool Interactor::select_controller()
     }
     const auto& controller = all_controllers[index];
 
+    if (controller.type == InterfaceData::Controller::Type::IOS && config_.configuration().controller.name != controller.name) {
+        config_.configuration().ios = { };
+    }
     config_.configuration().controller.name = controller.name;
     config_.configuration().controller.type = controller.type;
 
@@ -699,6 +754,8 @@ bool Interactor::select_controller()
     case InterfaceData::Controller::Type::Adb:
         config_.configuration().controller.type = InterfaceData::Controller::Type::Adb;
         return select_adb();
+    case InterfaceData::Controller::Type::IOS:
+        return select_ios(controller.ios);
     case InterfaceData::Controller::Type::Win32:
         config_.configuration().controller.type = InterfaceData::Controller::Type::Win32;
         return select_win32_hwnd(controller.win32);
@@ -883,6 +940,150 @@ bool Interactor::select_playcover(const MAA_PROJECT_INTERFACE_NS::InterfaceData:
     pc.address = buffer->empty() ? default_address : *buffer;
     std::cout << "\n";
 
+    return true;
+}
+
+bool Interactor::select_ios_auto_detect()
+{
+    std::cout << "Searching USB and Wi-Fi iOS devices...\n";
+    auto* list = MaaToolkitIOSDeviceListCreate();
+    if (!list) {
+        return true;
+    }
+    OnScopeLeave([&]() { MaaToolkitIOSDeviceListDestroy(list); });
+    const auto options = json::value(config_.configuration().ios.config).to_string();
+    if (!MaaToolkitIOSDeviceFindWithOptions(MaaIOSConnectionMethod_Auto, options.c_str(), nullptr, nullptr, list)) {
+        std::cout << MaaToolkitIOSDeviceListGetWarnings(list) << "\n";
+        return true;
+    }
+    std::vector<const MaaToolkitIOSDevice*> devices;
+    for (MaaSize i = 0; i < MaaToolkitIOSDeviceListSize(list); ++i) {
+        const auto* device = MaaToolkitIOSDeviceListAt(list, i);
+        if (!device || !MaaToolkitIOSDeviceGetUdid(device)[0]) {
+            continue;
+        }
+        devices.push_back(device);
+        std::cout << MAA_NS::utf8_to_crt(
+            std::format("\t{}. {}  {}\n", devices.size(), MaaToolkitIOSDeviceGetName(device), MaaToolkitIOSDeviceGetUdid(device)));
+    }
+    if (devices.empty()) {
+        std::cout << "No selectable device. Pair and prepare the device with xdb, or enter a UDID manually.\n";
+        return true;
+    }
+    std::cout << std::format("\t{}. Enter a UDID manually\n", devices.size() + 1);
+    const auto choice = input(devices.size() + 1, "Select device");
+    if (!choice) {
+        input_aborted_ = true;
+        return false;
+    }
+    if (*choice <= static_cast<int>(devices.size())) {
+        config_.configuration().ios.udid = MaaToolkitIOSDeviceGetUdid(devices[*choice - 1]);
+    }
+    return true;
+}
+
+bool Interactor::select_ios_device()
+{
+    auto& ios = config_.configuration().ios;
+    bool search = ios.udid.empty();
+    if (!ios.udid.empty()) {
+        std::cout << std::format("\n### Select iOS device ###\n\n\t1. Use current device: {}\n", ios.udid)
+                  << "\t2. Search devices\n"
+                     "\t3. Enter a UDID manually\n";
+        const auto choice = input(3, "Choose device action", 1);
+        if (!choice) {
+            input_aborted_ = true;
+            return false;
+        }
+        if (*choice == 1) {
+            return true;
+        }
+        search = *choice == 2;
+    }
+    if (search && !select_ios_auto_detect()) {
+        return false;
+    }
+
+    std::cout << "Device UDID is required. Select a discovered device or enter its UDID.\n";
+    do {
+        const auto value = read_line(std::format("UDID [{}]: ", ios.udid));
+        if (!value) {
+            input_aborted_ = true;
+            return false;
+        }
+        if (!value->empty()) {
+            ios.udid = *value;
+        }
+        if (ios.udid.empty()) {
+            std::cout << "Device UDID cannot be empty.\n";
+        }
+    } while (ios.udid.empty());
+    return true;
+}
+
+bool Interactor::select_ios(const MAA_PROJECT_INTERFACE_NS::InterfaceData::Controller::IOSConfig& ios_config)
+{
+    std::cout << "### Configure iOS device ###\n\n"
+                 "Pair and prepare the device with xdb before running tasks.\n";
+    auto& ios = config_.configuration().ios;
+    for (const auto& [key, value] : ios_config.config) {
+        if (!ios.config.contains(key)) {
+            ios.config[key] = value;
+        }
+    }
+    if (ios.connection.empty()) {
+        ios.connection = ios_config.connection;
+    }
+    if (ios.screencap.empty()) {
+        ios.screencap = ios_config.screencap;
+    }
+    if (ios.udid.empty()) {
+        ios.udid = ios_config.udid;
+    }
+    if (!select_ios_device()) {
+        return false;
+    }
+
+    std::cout << "\n### Select connection method ###\n\n"
+                 "\t1. Auto: prefer USB when no Wi-Fi address is set; otherwise Wi-Fi\n"
+                 "\t2. USB\n"
+                 "\t3. Wi-Fi\n";
+    const int default_transport = ios.connection == "USB" ? 2 : ios.connection == "WiFi" ? 3 : 1;
+    const auto transport = input(3, "Choose connection method", default_transport);
+    if (!transport) {
+        input_aborted_ = true;
+        return false;
+    }
+    ios.connection = *transport == 1 ? "Auto" : *transport == 2 ? "USB" : "WiFi";
+    if (ios.connection != "USB") {
+        std::cout << "Wi-Fi address: IP for direct connection, auto for Wi-Fi discovery.\n"
+                     "Enter - to clear it; Auto with an empty address prefers USB, then paired Wi-Fi.\n";
+        const auto current = ios.config.get("wifi_address", ios.connection == "WiFi" ? std::string("auto") : std::string());
+        const auto address = read_line(std::format("Wi-Fi address [{}]: ", current));
+        if (!address) {
+            input_aborted_ = true;
+            return false;
+        }
+        ios.config["wifi_address"] = *address == "-" ? std::string() : address->empty() ? current : *address;
+    }
+    else {
+        ios.config.erase("wifi_address");
+    }
+
+    std::cout << "\n### Select screencap method ###\n\n"
+                 "\t1. Stream: video frames, low latency, lossy, background decoding\n"
+                 "\t2. ScreenshotService: lossless screenshot RPC, no background decoding\n"
+                 "\t3. Both: stream first, fall back to the screenshot service\n";
+    const int default_screencap = ios.screencap == "Stream"                                            ? 1
+                                  : ios.screencap == "ScreenshotService" || ios.screencap == "Service" ? 2
+                                                                                                       : 3;
+    const auto choice = input(3, "Choose screencap method", default_screencap);
+    if (!choice) {
+        input_aborted_ = true;
+        return false;
+    }
+    ios.screencap = *choice == 1 ? "Stream" : *choice == 2 ? "ScreenshotService" : "Stream|ScreenshotService";
+    std::cout << "\n";
     return true;
 }
 
@@ -1527,7 +1728,8 @@ bool Interactor::process_option(
     const std::string& option_name,
     const std::string& task_display_name,
     std::vector<MAA_PROJECT_INTERFACE_NS::Configuration::Option>& config_options,
-    bool auto_accept_default)
+    bool auto_accept_default,
+    const std::vector<MAA_PROJECT_INTERFACE_NS::Configuration::Option>* current_options)
 {
     using namespace MAA_PROJECT_INTERFACE_NS;
 
@@ -1548,6 +1750,7 @@ bool Interactor::process_option(
 
     Configuration::Option config_opt;
     config_opt.name = option_name;
+    const Configuration::Option* current_config_opt = current_options ? find_config_option(*current_options, option_name) : nullptr;
 
     std::string opt_display_name = get_display_name(option_name, opt.label);
 
@@ -1566,6 +1769,13 @@ bool Interactor::process_option(
             LogWarn << "default_case not found in cases, ignoring it" << VAR(option_name) << VAR(*str);
         }
     }
+    const InterfaceData::Option::Case* initial_case_ptr = default_case_ptr;
+    if (current_config_opt && (opt.type == InterfaceData::Option::Type::Select || opt.type == InterfaceData::Option::Type::Switch)) {
+        auto current_case_iter = std::ranges::find(opt.cases, current_config_opt->value, std::mem_fn(&InterfaceData::Option::Case::name));
+        if (current_case_iter != opt.cases.end()) {
+            initial_case_ptr = &(*current_case_iter);
+        }
+    }
 
     switch (opt.type) {
     case InterfaceData::Option::Type::Select: {
@@ -1574,9 +1784,9 @@ bool Interactor::process_option(
             return false;
         }
 
-        if (default_case_ptr && auto_accept_default) {
-            config_opt.value = default_case_ptr->name;
-            selected_cases.push_back(default_case_ptr);
+        if (initial_case_ptr && auto_accept_default) {
+            config_opt.value = initial_case_ptr->name;
+            selected_cases.push_back(initial_case_ptr);
             break;
         }
 
@@ -1590,7 +1800,7 @@ bool Interactor::process_option(
         for (size_t i = 0; i < opt.cases.size(); ++i) {
             const auto& case_item = opt.cases[i];
             std::string case_display_name = get_display_name(case_item.name, case_item.label);
-            const bool is_default = default_case_ptr == &case_item;
+            const bool is_default = initial_case_ptr == &case_item;
             if (is_default) {
                 default_index = i + 1;
             }
@@ -1638,9 +1848,9 @@ bool Interactor::process_option(
         const auto* yes_case = find_named_case(yes_names);
         const auto* no_case = find_named_case(no_names);
 
-        if (default_case_ptr && auto_accept_default) {
-            config_opt.value = default_case_ptr->name;
-            selected_cases.push_back(default_case_ptr);
+        if (initial_case_ptr && auto_accept_default) {
+            config_opt.value = initial_case_ptr->name;
+            selected_cases.push_back(initial_case_ptr);
             break;
         }
 
@@ -1659,7 +1869,7 @@ bool Interactor::process_option(
             for (size_t i = 0; i < opt.cases.size(); ++i) {
                 const auto& case_item = opt.cases[i];
                 std::string case_display_name = get_display_name(case_item.name, case_item.label);
-                const bool is_default = default_case_ptr == &case_item;
+                const bool is_default = initial_case_ptr == &case_item;
                 if (is_default) {
                     fallback_default_index = i + 1;
                 }
@@ -1695,7 +1905,7 @@ bool Interactor::process_option(
         std::cout << "\n";
 
         // default_case 只在能被 Y/N 表达时作为预选值（指向第三个 case 时忽略）
-        const auto* default_yn_case = (default_case_ptr == yes_case || default_case_ptr == no_case) ? default_case_ptr : nullptr;
+        const auto* default_yn_case = (initial_case_ptr == yes_case || initial_case_ptr == no_case) ? initial_case_ptr : nullptr;
         if (default_yn_case) {
             std::cout << std::format("Input Y/N (default {}): ", default_yn_case == yes_case ? "Y" : "N");
         }
@@ -1750,12 +1960,26 @@ bool Interactor::process_option(
         // 与 select/switch 一致：default_case 只作为「初始选中值」解析成预选编号（1-based），
         // 交互流程中列出 cases（预选标 [x]，回车即保持预选）；仅自动补全流程直接采用。
         std::vector<int> default_indexes;
-        if (auto* vec = std::get_if<std::vector<std::string>>(&opt.default_case); vec && !vec->empty()) {
-            for (const auto& default_name : *vec) {
+        const std::vector<std::string>* initial_values = nullptr;
+        if (current_config_opt && selection_count_valid(current_config_opt->values)) {
+            const bool all_values_valid = std::ranges::all_of(current_config_opt->values, [&](const auto& value) {
+                return std::ranges::find(opt.cases, value, std::mem_fn(&InterfaceData::Option::Case::name)) != opt.cases.end();
+            });
+            if (all_values_valid) {
+                initial_values = &current_config_opt->values;
+            }
+        }
+        if (!initial_values) {
+            if (auto* vec = std::get_if<std::vector<std::string>>(&opt.default_case); vec && !vec->empty()) {
+                initial_values = vec;
+            }
+        }
+        if (initial_values) {
+            for (const auto& default_name : *initial_values) {
                 auto case_iter = std::ranges::find(opt.cases, default_name, std::mem_fn(&InterfaceData::Option::Case::name));
                 if (case_iter == opt.cases.end()) {
                     // 旧实现会把不存在的名字直接写进配置，随后被 check_task 判定失效而删掉整个任务
-                    LogWarn << "default_case not found in cases, ignoring it" << VAR(option_name) << VAR(default_name);
+                    LogWarn << "initial value not found in cases, ignoring it" << VAR(option_name) << VAR(default_name);
                     continue;
                 }
                 // 记录 1-based 预选编号，按 cases 顺序排序，与 Configurator 的应用顺序保持一致
@@ -1876,6 +2100,11 @@ bool Interactor::process_option(
             }
 
             std::string default_val = input_def.default_;
+            if (current_config_opt) {
+                if (auto value_iter = current_config_opt->inputs.find(input_def.name); value_iter != current_config_opt->inputs.end()) {
+                    default_val = value_iter->second;
+                }
+            }
             std::string input_display_name = get_display_name(input_def.name, input_def.label);
             if (!input_def.description.empty()) {
                 std::string input_desc = read_text_content(input_def.description);
@@ -1935,12 +2164,81 @@ bool Interactor::process_option(
         }
         std::cout << "\n";
     } break;
+
+    case InterfaceData::Option::Type::Hotkey: {
+        const auto keycode_set = MaaPiCliHotkey::keycode_set(config_.interface_data(), config_.configuration());
+
+        std::cout << MAA_NS::utf8_to_crt(
+            std::format(
+                "\n\n## Hotkey option \"{}\" for \"{}\" ##\n\n",
+                MaaPiCliTerminal::sanitize(opt_display_name),
+                MaaPiCliTerminal::sanitize(task_display_name)));
+        if (!opt.description.empty()) {
+            std::string desc_text = read_text_content(opt.description);
+            std::cout << MAA_NS::utf8_to_crt(MaaPiCliTerminal::sanitize(desc_text, true)) << "\n\n";
+        }
+
+        for (const auto& hotkey_def : opt.hotkeys) {
+            if (auto_accept_default) {
+                auto combo = MaaPiCliHotkey::parse(hotkey_def.default_, keycode_set);
+                if (!combo) {
+                    std::cout << "Cannot accept an invalid default hotkey for the selected controller.\n";
+                    return false;
+                }
+                config_opt.hotkeys[hotkey_def.name] = combo->canonical;
+                continue;
+            }
+
+            std::string initial_value = hotkey_def.default_;
+            if (current_config_opt) {
+                if (auto iter = current_config_opt->hotkeys.find(hotkey_def.name); iter != current_config_opt->hotkeys.end()) {
+                    initial_value = iter->second;
+                }
+            }
+            std::string hotkey_display_name = get_display_name(hotkey_def.name, hotkey_def.label);
+            if (!hotkey_def.description.empty()) {
+                std::string hotkey_desc = read_text_content(hotkey_def.description);
+                std::cout << MAA_NS::utf8_to_crt(MaaPiCliTerminal::sanitize(hotkey_desc, true)) << "\n";
+            }
+            std::cout << MAA_NS::utf8_to_crt(
+                std::format(
+                    "{} [{}] (e.g. Ctrl+Alt+F1, press Enter to keep): ",
+                    MaaPiCliTerminal::sanitize(hotkey_display_name),
+                    MaaPiCliTerminal::sanitize(initial_value)));
+
+            auto buffer = read_line();
+            if (!buffer) {
+                input_aborted_ = true;
+                return false;
+            }
+
+            std::string value = buffer->empty() ? initial_value : *buffer;
+
+            // Normalize and validate the combo; retry until it resolves on the current platform.
+            while (true) {
+                if (auto parts = MaaPiCliHotkey::parse(value, keycode_set)) {
+                    value = parts->canonical;
+                    break;
+                }
+                std::cout << MAA_NS::utf8_to_crt(std::format("Invalid hotkey \"{}\", please retry: ", MaaPiCliTerminal::sanitize(value)));
+                buffer = read_line();
+                if (!buffer) {
+                    input_aborted_ = true;
+                    return false;
+                }
+                value = buffer->empty() ? initial_value : *buffer;
+            }
+
+            config_opt.hotkeys[hotkey_def.name] = value;
+        }
+        std::cout << "\n";
+    } break;
     }
 
     std::vector<Configuration::Option> nested_options;
     for (const auto* sc : selected_cases) {
         for (const auto& sub_option_name : sc->option) {
-            if (!process_option(sub_option_name, task_display_name, nested_options, auto_accept_default)) {
+            if (!process_option(sub_option_name, task_display_name, nested_options, auto_accept_default, current_options)) {
                 return false;
             }
         }
@@ -2126,31 +2424,21 @@ void Interactor::edit_task()
             std::cout << MAA_NS::utf8_to_crt(task_desc) << "\n\n";
         }
 
-        // 空 option 的任务:补全一次
-        if (config_task.option.empty()) {
-            if (data_task_iter == config_.interface_data().task.end() || data_task_iter->option.empty()) {
-                std::cout << "This task has no options.\n\n";
-                continue; // 回到任务选择
-            }
-
-            std::cout << "This task has no configured options yet.\n";
-            std::cout << "Configure all " << data_task_iter->option.size() << " option(s) now:\n";
-
-            std::vector<Configuration::Option> config_options;
-            bool ok = true;
-            for (const auto& option_name : data_task_iter->option) {
-                if (!process_option(option_name, task_display, config_options, /*auto_accept_default=*/false)) {
-                    LogError << "Failed to process option" << VAR(option_name);
-                    std::cout << "Failed to configure option.\n\n";
-                    ok = false;
-                    break;
+        // 补全当前活动分支中缺失的选项，同时保留已有配置。
+        if (data_task_iter != config_.interface_data().task.end() && !data_task_iter->option.empty()) {
+            auto completed_options = config_task.option;
+            if (!ensure_declared_option_tree(data_task_iter->option, task_display, completed_options, /*auto_accept_default=*/false)) {
+                if (input_aborted_) {
+                    return;
                 }
+                std::cout << "Failed to configure task options.\n\n";
+                continue;
             }
-            if (!ok) {
-                continue; // 回到任务选择
-            }
-            config_task.option = std::move(config_options);
-            std::cout << "\nTask configured with " << config_task.option.size() << " option(s).\n\n";
+            config_task.option = std::move(completed_options);
+        }
+        else if (config_task.option.empty()) {
+            std::cout << "This task has no options.\n\n";
+            continue; // 回到任务选择
         }
 
         // 选择选项
@@ -2199,6 +2487,16 @@ void Interactor::edit_task()
                     }
                     val_str += "}";
                 }
+                else if (!opt.hotkeys.empty()) {
+                    val_str = "{";
+                    for (const auto& [key, value] : opt.hotkeys) {
+                        if (val_str.size() > 1) {
+                            val_str += ", ";
+                        }
+                        val_str += MaaPiCliTerminal::sanitize(key) + "=" + MaaPiCliTerminal::sanitize(value);
+                    }
+                    val_str += "}";
+                }
                 else {
                     val_str = "(empty)";
                 }
@@ -2233,28 +2531,11 @@ void Interactor::edit_task()
             const size_t oi = static_cast<size_t>(*opt_num - 1);
             const std::string edited_name = config_task.option[oi].name;
 
-            std::vector<Configuration::Option> edited_result;
-            bool ok = process_option(edited_name, task_display, edited_result, /*auto_accept_default=*/false);
-
-            if (!ok) {
-                LogError << "Failed to edit option" << VAR(edited_name);
-                std::cout << "Failed to edit option.\n\n";
-                continue; // 留在这个任务的选项列表
-            }
-
-            // 写回 config_task.option[oi]，并整体替换旧子树
-            auto new_iter = std::ranges::find_if(edited_result, [&](const auto& o) { return o.name == edited_name; });
-
-            if (new_iter == edited_result.end()) {
-                LogError << "Edited option not produced" << VAR(edited_name);
-                continue;
-            }
-
             // 定位旧子树范围 [subtree_begin, subtree_end)
             auto subtree_begin = config_task.option.begin() + static_cast<std::ptrdiff_t>(oi);
-            auto subtree_end = subtree_begin;
+            auto subtree_end = std::next(subtree_begin);
 
-            // active_names 保存当前已确认属于子树的选项的直接子选项名
+            // active_names 保存当前已确认属于子树的选项名
             std::unordered_set<std::string> active_names;
             auto collect_child_names = [&](const std::string& name) {
                 std::vector<const InterfaceData::Option::Case*> selected_cases;
@@ -2269,11 +2550,27 @@ void Interactor::edit_task()
             };
 
             collect_child_names(edited_name);
-            ++subtree_end;
-
             while (subtree_end != config_task.option.end() && active_names.contains(subtree_end->name)) {
                 collect_child_names(subtree_end->name);
                 ++subtree_end;
+            }
+
+            std::vector<Configuration::Option> current_subtree(subtree_begin, subtree_end);
+            std::vector<Configuration::Option> edited_result;
+            bool ok = process_option(edited_name, task_display, edited_result, /*auto_accept_default=*/false, &current_subtree);
+
+            if (!ok) {
+                LogError << "Failed to edit option" << VAR(edited_name);
+                std::cout << "Failed to edit option.\n\n";
+                continue; // 留在这个任务的选项列表
+            }
+
+            // 写回 config_task.option[oi]，并整体替换旧子树
+            auto new_iter = std::ranges::find_if(edited_result, [&](const auto& o) { return o.name == edited_name; });
+
+            if (new_iter == edited_result.end()) {
+                LogError << "Edited option not produced" << VAR(edited_name);
+                continue;
             }
 
             config_task.option.erase(subtree_begin, subtree_end);
@@ -2314,6 +2611,13 @@ void Interactor::print_config_tasks(bool with_index) const
                 for (const auto& [key, val] : opt.inputs) {
                     std::cout << "\t\t\t" << MAA_NS::utf8_to_crt(key) << ": "
                               << MAA_NS::utf8_to_crt(display_input_value(opt.name, key, val)) << "\n";
+                }
+            }
+            else if (!opt.hotkeys.empty()) {
+                std::cout << "\t\t- " << MAA_NS::utf8_to_crt(MaaPiCliTerminal::sanitize(opt.name)) << ":\n";
+                for (const auto& [key, val] : opt.hotkeys) {
+                    std::cout << "\t\t\t" << MAA_NS::utf8_to_crt(MaaPiCliTerminal::sanitize(key)) << ": "
+                              << MAA_NS::utf8_to_crt(MaaPiCliTerminal::sanitize(val)) << "\n";
                 }
             }
         }
@@ -2402,20 +2706,10 @@ bool Interactor::check_validity()
     }
 
     if (config_.configuration().controller.type == InterfaceData::Controller::Type::MacOS) {
-        auto& mac = config_.configuration().macos;
-        if (mac.window_id == 0 || mac.title.empty()) {
-            auto& name = config_.configuration().controller.name;
-            auto controller_iter =
-                std::ranges::find(config_.interface_data().controller, name, std::mem_fn(&InterfaceData::Controller::name));
-
-            if (controller_iter == config_.interface_data().controller.end()) {
-                LogError << "Controller not found" << VAR(name);
-                return false;
-            }
-
-            select_macos(controller_iter->macos);
-            return mac.window_id != 0;
-        }
+#if !defined(__APPLE__)
+        LogError << "MacOS controller is only supported on macOS";
+        return false;
+#endif
     }
 
     if (config_.configuration().controller.type == InterfaceData::Controller::Type::Linux) {
@@ -2493,6 +2787,39 @@ bool Interactor::check_validity()
                 select_gamepad(controller_iter->gamepad);
             }
         }
+    }
+
+    return true;
+}
+
+bool Interactor::check_macos_window()
+{
+    using namespace MAA_PROJECT_INTERFACE_NS;
+
+    auto& mac = config_.configuration().macos;
+    bool window_found = false;
+    if (mac.window_id != 0) {
+        auto list_handle = MaaToolkitDesktopWindowListCreate();
+        OnScopeLeave([&]() { MaaToolkitDesktopWindowListDestroy(list_handle); });
+
+        MaaToolkitDesktopWindowFindAll(list_handle);
+
+        for (MaaSize i = 0; i < MaaToolkitDesktopWindowListSize(list_handle); ++i) {
+            auto window = MaaToolkitDesktopWindowListAt(list_handle, i);
+            if (reinterpret_cast<uintptr_t>(MaaToolkitDesktopWindowGetHandle(window)) == mac.window_id) {
+                window_found = true;
+                break;
+            }
+        }
+    }
+    if (!window_found) {
+        const auto* controller = find_current_controller();
+        if (!controller) {
+            LogError << "Controller not found" << VAR(config_.configuration().controller.name);
+            return false;
+        }
+
+        return select_macos(controller->macos) && mac.window_id != 0;
     }
 
     return true;
@@ -2676,6 +3003,7 @@ bool Interactor::select_runtime_option_cases(
     } break;
 
     case InterfaceData::Option::Type::Input:
+    case InterfaceData::Option::Type::Hotkey:
         break;
     }
 
@@ -2690,8 +3018,8 @@ bool Interactor::ensure_declared_option_tree(
 {
     using namespace MAA_PROJECT_INTERFACE_NS;
 
-    std::vector<Configuration::Option> existing_options = std::move(config_options);
-    config_options.clear();
+    auto existing_options = config_options;
+    std::vector<Configuration::Option> completed_options;
 
     std::function<bool(const std::string&)> ensure_option = [&](const std::string& option_name) -> bool {
         auto data_option_iter = config_.interface_data().option.find(option_name);
@@ -2713,7 +3041,7 @@ bool Interactor::ensure_declared_option_tree(
             std::ranges::find_if(existing_options, [&](const auto& config_option) { return config_option.name == option_name; });
         if (existing_option_iter == existing_options.end()) {
             // Interface changes may add a required option; automatic completion must not interrupt runtime setup.
-            return process_option(option_name, context_display_name, config_options, auto_accept_default);
+            return process_option(option_name, context_display_name, completed_options, auto_accept_default);
         }
 
         if (data_option.type == InterfaceData::Option::Type::Input) {
@@ -2723,15 +3051,31 @@ bool Interactor::ensure_declared_option_tree(
                 }
             }
         }
+        else if (data_option.type == InterfaceData::Option::Type::Hotkey) {
+            for (const auto& hotkey_def : data_option.hotkeys) {
+                if (!existing_option_iter->hotkeys.contains(hotkey_def.name)) {
+                    existing_option_iter->hotkeys.emplace(hotkey_def.name, hotkey_def.default_);
+                }
+            }
+            if (auto_accept_default
+                && !MaaPiCliHotkey::normalize_hotkeys(
+                    data_option,
+                    *existing_option_iter,
+                    MaaPiCliHotkey::keycode_set(config_.interface_data(), config_.configuration()))) {
+                LogError << "Invalid configured hotkey" << VAR(option_name);
+                std::cout << "Cannot use the saved hotkey for the selected controller. Reconfigure the option before running tasks.\n";
+                return false;
+            }
+        }
 
         std::vector<const InterfaceData::Option::Case*> selected_cases;
         if (!select_runtime_option_cases(option_name, existing_options, selected_cases)) {
             LogWarn << "Invalid runtime option found, recreating it" << VAR(context_display_name) << VAR(option_name);
             existing_options.erase(existing_option_iter);
-            return process_option(option_name, context_display_name, config_options, auto_accept_default);
+            return process_option(option_name, context_display_name, completed_options, auto_accept_default);
         }
 
-        config_options.push_back(*existing_option_iter);
+        completed_options.push_back(*existing_option_iter);
         for (const auto* selected_case : selected_cases) {
             for (const auto& active_option : selected_case->option) {
                 if (!ensure_option(active_option)) {
@@ -2749,6 +3093,7 @@ bool Interactor::ensure_declared_option_tree(
         }
     }
 
+    config_options = std::move(completed_options);
     return true;
 }
 
@@ -3003,6 +3348,27 @@ bool Interactor::apply_preset()
                         option.inputs.emplace(key, value.as_string());
                     }
                     break;
+                case InterfaceData::Option::Type::Hotkey:
+                    if (!option_value.is_object()) {
+                        LogError << "Invalid preset hotkey value" << VAR(preset_pretask.name) << VAR(option_name);
+                        return false;
+                    }
+                    for (const auto& [key, value] : option_value.as_object()) {
+                        auto hotkey = std::ranges::find(data_option.hotkeys, key, &InterfaceData::Option::Hotkey::name);
+                        if (hotkey == data_option.hotkeys.end() || !value.is_string()) {
+                            LogError << "Invalid preset hotkey" << VAR(preset_pretask.name) << VAR(option_name) << VAR(key);
+                            return false;
+                        }
+                        option.hotkeys.emplace(key, value.as_string());
+                    }
+                    if (!MaaPiCliHotkey::normalize_hotkeys(
+                            data_option,
+                            option,
+                            MaaPiCliHotkey::keycode_set(config_.interface_data(), config_.configuration()))) {
+                        LogError << "Invalid preset hotkey combo" << VAR(preset_pretask.name) << VAR(option_name);
+                        return false;
+                    }
+                    break;
                 }
                 item.option.emplace_back(std::move(option));
             }
@@ -3085,6 +3451,27 @@ bool Interactor::apply_preset()
                     }
                 }
                 break;
+            case InterfaceData::Option::Type::Hotkey:
+                if (!opt_value.is_object()) {
+                    LogError << "Invalid preset hotkey value" << VAR(preset_task.name) << VAR(opt_name);
+                    return false;
+                }
+                for (const auto& [key, value] : opt_value.as_object()) {
+                    const auto field = std::ranges::find(opt_iter->second.hotkeys, key, &InterfaceData::Option::Hotkey::name);
+                    if (field == opt_iter->second.hotkeys.end() || !value.is_string()) {
+                        LogError << "Invalid preset hotkey field" << VAR(preset_task.name) << VAR(opt_name) << VAR(key);
+                        return false;
+                    }
+                    config_opt.hotkeys[key] = value.as_string();
+                }
+                if (!MaaPiCliHotkey::normalize_hotkeys(
+                        opt_iter->second,
+                        config_opt,
+                        MaaPiCliHotkey::keycode_set(config_.interface_data(), config_.configuration()))) {
+                    LogError << "Invalid preset hotkey combo" << VAR(preset_task.name) << VAR(opt_name);
+                    return false;
+                }
+                break;
             }
 
             config_task.option.emplace_back(std::move(config_opt));
@@ -3147,16 +3534,31 @@ std::string Interactor::read_text_content(const std::string& text) const
     // 先翻译文本（如果以 $ 开头）
     std::string translated = config_.translate(text);
 
-    // 尝试作为文件路径读取
-    auto file_path = config_.resource_dir() / MAA_NS::path(translated);
+    // 只读取资源目录内的相对路径；翻译后的路径也必须通过边界校验。
+    const auto relative_path = MAA_NS::path(translated);
     constexpr size_t kMaxPath = 255;
-    if (MAA_NS::path_to_utf8_string(file_path).size() < kMaxPath && std::filesystem::exists(file_path)) {
-        std::ifstream ifs(file_path);
-        if (ifs.is_open()) {
-            std::stringstream buffer;
-            buffer << ifs.rdbuf();
-            return buffer.str();
-        }
+    if (relative_path.has_root_path() || translated.find('\0') != std::string::npos
+        || MAA_NS::path_to_utf8_string(config_.resource_dir() / relative_path).size() >= kMaxPath) {
+        return translated;
+    }
+
+    std::error_code ec;
+    const auto resource_dir = std::filesystem::weakly_canonical(config_.resource_dir(), ec);
+    if (ec) {
+        return translated;
+    }
+    const auto file_path = std::filesystem::weakly_canonical(resource_dir / relative_path, ec);
+    if (ec) {
+        return translated;
+    }
+    // 按目录组件比较，避免 resource-other 被当作 resource 的子目录；归一化会解析符号链接。
+    const auto [root_end, file_end] = std::mismatch(resource_dir.begin(), resource_dir.end(), file_path.begin(), file_path.end());
+    if (root_end != resource_dir.end()) {
+        return translated;
+    }
+
+    if (auto content = MaaPiCliText::read_canonical_file(file_path)) {
+        return std::move(*content);
     }
 
     // 不是文件，直接返回翻译后的文本

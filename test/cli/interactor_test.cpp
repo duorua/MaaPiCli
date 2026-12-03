@@ -1,3 +1,4 @@
+#include "CLI/TextFile.h"
 #include "CLI/interactor.h"
 
 #include "MaaUtils/Platform.h"
@@ -9,6 +10,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -100,7 +103,7 @@ void test_preset_controller_filter(const std::filesystem::path& fixture_dir)
         }
 
         {
-            StreamRedirector redirector("7\n1\n8\n");
+            StreamRedirector redirector("8\n1\n9\n");
             std::filesystem::current_path(root_dir);
             Interactor interactor("user");
             require(interactor.load(fixture_dir), "controller-filtered preset fixture should load");
@@ -135,7 +138,7 @@ void test_preset_controller_filter(const std::filesystem::path& fixture_dir)
         stream << config.to_json().dumps();
     }
     {
-        StreamRedirector redirector("7\n");
+        StreamRedirector redirector("8\n");
         Interactor interactor(user_dir);
         require(interactor.load(fixture_dir / "no_match"), "a fixture with no applicable presets should load");
         require(interactor.interact(), "exit should retain its original index when no presets apply");
@@ -161,7 +164,7 @@ void test_path_inputs_and_agent_environment(const std::filesystem::path& fixture
     const std::string file = "C:\\future folder\\配置.json";
     const auto directory = MAA_NS::path_to_utf8_string(user_dir / "future folder");
     {
-        StreamRedirector redirector("3\n3\ninvalid.txt\n" + file + "\n" + directory + "\n\n\n\n8\n");
+        StreamRedirector redirector("3\n3\ninvalid.txt\n" + file + "\n" + directory + "\n\n\n\n9\n");
         Interactor interactor(user_dir);
         require(interactor.load(fixture_dir), "file and directory inputs should load without native dialogs");
         require(interactor.interact(), "manual path inputs should save successfully");
@@ -174,7 +177,10 @@ void test_path_inputs_and_agent_environment(const std::filesystem::path& fixture
 
     Configurator reloaded;
     const auto original_cwd = std::filesystem::current_path();
-    require(reloaded.load(fixture_dir, std::filesystem::relative(user_dir)), "saved paths and a relative user directory should load");
+    std::filesystem::current_path(user_dir.parent_path());
+    const bool loaded = reloaded.load(fixture_dir, user_dir.filename());
+    std::filesystem::current_path(original_cwd);
+    require(loaded, "saved paths and a relative user directory should load");
     require(reloaded.configuration().task.size() == 1, "manual path input should add one task");
     if (!reloaded.configuration().task.empty() && !reloaded.configuration().task.front().option.empty()) {
         const auto& inputs = reloaded.configuration().task.front().option.front().inputs;
@@ -209,6 +215,141 @@ void test_path_inputs_and_agent_environment(const std::filesystem::path& fixture
         }
     }
     std::filesystem::remove_all(user_dir.parent_path());
+}
+
+void test_text_content_link_replacement()
+{
+    const auto root = unique_temp_directory();
+    const auto resource = root / "resource";
+    const auto outside = root / "outside";
+    std::filesystem::create_directories(resource / "docs");
+    std::filesystem::create_directories(outside);
+    std::ofstream(resource / "docs/text.txt") << "safe text\n";
+    std::ofstream(outside / "text.txt") << "outside secret";
+    const auto resolved = std::filesystem::canonical(resource / "docs/text.txt");
+    require(MaaPiCliText::read_canonical_file(resolved) == "safe text\n", "the checked file handle should return normal text");
+
+    // Simulate replacement after canonicalization/boundary validation, before opening.
+    std::filesystem::rename(resource / "docs/text.txt", resource / "docs/original.txt");
+    std::error_code ec;
+    std::filesystem::create_symlink(outside / "text.txt", resource / "docs/text.txt", ec);
+    if (ec) {
+#ifdef _WIN32
+        std::cerr << "SKIPPED: replacement symlink fixtures: " << ec.message() << '\n';
+#else
+        require(false, "replacement symlink fixture should be created: " + ec.message());
+#endif
+        std::filesystem::remove_all(root);
+        return;
+    }
+    require(!MaaPiCliText::read_canonical_file(resolved), "a file replaced by a symlink after validation must not be read");
+    std::filesystem::remove(resource / "docs/text.txt");
+    std::filesystem::rename(resource / "docs/original.txt", resource / "docs/text.txt");
+
+    std::filesystem::rename(resource / "docs", resource / "original-docs");
+    std::filesystem::create_directory_symlink(outside, resource / "docs");
+    require(!MaaPiCliText::read_canonical_file(resolved), "a parent directory replaced after validation must not be followed");
+    std::filesystem::remove(resource / "docs");
+    std::filesystem::rename(resource / "original-docs", resource / "docs");
+
+    std::filesystem::rename(resource, root / "original-resource");
+    std::filesystem::create_directories(outside / "docs");
+    std::ofstream(outside / "docs/text.txt") << "outside root secret";
+    std::filesystem::create_directory_symlink(outside, resource);
+    require(!MaaPiCliText::read_canonical_file(resolved), "a resource root replaced after validation must not be followed");
+    std::filesystem::remove_all(root);
+}
+
+void test_text_content_path_boundaries()
+{
+    using namespace MAA_PROJECT_INTERFACE_NS;
+
+    const auto root = unique_temp_directory();
+    const auto resource_dir = root / "resource";
+    const auto user_dir = root / "user";
+    std::filesystem::create_directories(resource_dir / "docs");
+    std::filesystem::create_directories(root / "resource-other");
+    std::filesystem::create_directories(user_dir / "config");
+    const std::string safe_content = "Text inside the resource directory";
+    const std::string secret_content = "SECRET outside the resource directory";
+    std::ofstream(resource_dir / "docs/text.txt") << safe_content;
+    std::ofstream(root / "secret.txt") << secret_content;
+    std::ofstream(root / "resource-other/secret.txt") << secret_content;
+
+    std::vector<std::string> declared {
+        "docs/text.txt",
+        "docs/../docs/text.txt",
+        "../secret.txt",
+        "../resource-other/secret.txt",
+        MAA_NS::path_to_utf8_string(root / "secret.txt"),
+        MAA_NS::path_to_utf8_string(resource_dir / "docs/text.txt"),
+        std::string("docs/text.txt\0ignored", 21),
+        "docs",
+        "missing.txt",
+        "Plain welcome text",
+        std::string(300, 'x'),
+        "https://example.com/welcome.txt",
+        "file://" + MAA_NS::path_to_utf8_string(root / "secret.txt"),
+    };
+    auto expected = declared;
+    expected[0] = safe_content;
+    expected[1] = safe_content;
+
+    const auto add_symlink_case = [&](const auto& target, const std::string& name, bool directory, const std::string& resolved) {
+        std::error_code ec;
+        if (directory) {
+            std::filesystem::create_directory_symlink(target, resource_dir / name, ec);
+        }
+        else {
+            std::filesystem::create_symlink(target, resource_dir / name, ec);
+        }
+        if (ec) {
+#ifdef _WIN32
+            std::cerr << "SKIPPED: symlink case " << name << ": " << ec.message() << '\n';
+#else
+            require(false, "symlink fixture should be created: " + name + ": " + ec.message());
+#endif
+            return;
+        }
+        declared.emplace_back(name + (directory ? "/secret.txt" : ""));
+        expected.emplace_back(resolved.empty() ? declared.back() : resolved);
+    };
+    add_symlink_case(root / "secret.txt", "outside-link", false, "");
+    add_symlink_case(root / "resource-other", "outside-directory", true, "");
+    add_symlink_case(resource_dir / "docs/text.txt", "inside-link", false, safe_content);
+    add_symlink_case(root / "missing.txt", "dangling-link", false, "");
+
+    auto interface = json::parse(R"json({
+        "interface_version": 2,
+        "controller": [ { "name": "adb-controller", "type": "Adb" } ],
+        "resource": [ { "name": "default-resource", "path": [] } ],
+        "description": "../secret.txt"
+    })json")
+                         .value();
+    json::array welcome;
+    for (const auto& text : declared) {
+        welcome.emplace_back(text);
+    }
+    interface["welcome"] = std::move(welcome);
+    std::ofstream(resource_dir / "interface.json") << interface.dumps();
+    Configuration config;
+    config.controller.name = "adb-controller";
+    config.resource = "default-resource";
+    std::ofstream(user_dir / "config/maa_pi_config.json") << config.to_json().dumps();
+
+    {
+        StreamRedirector redirector;
+        Interactor interactor(user_dir);
+        require(interactor.load(resource_dir), "text path boundary fixture should load");
+        require(interactor.interact(), "text path boundary fixture should exit on EOF");
+        const auto output = redirector.output().str();
+        require(output.find(secret_content) == std::string::npos, "welcome and description must not disclose files outside resources");
+        require(output.find("Description: ../secret.txt") != std::string::npos, "an unsafe description should remain literal text");
+    }
+    const auto saved = Parser::parse_config(user_dir / "config/maa_pi_config.json");
+    require(saved && saved->last_welcome == declared, "declared welcome paths should remain unchanged");
+    require(saved && saved->last_resolved_welcome == expected, "only regular files reached by safe relative paths should be read");
+    std::filesystem::remove_all(root);
 }
 
 #if defined(__APPLE__)
@@ -325,11 +466,19 @@ bool remove_configuration_acl(const std::filesystem::path& path)
 
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--text-content-only") {
+        test_text_content_path_boundaries();
+        test_text_content_link_replacement();
+        return failures == 0 ? 0 : 1;
+    }
+
     const std::filesystem::path fixture_dir = MAAPICLI_TEST_FIXTURE_DIR;
     test_preset_controller_filter(fixture_dir.parent_path() / "pi_extensions");
     test_path_inputs_and_agent_environment(fixture_dir.parent_path() / "pi_extensions");
+    test_text_content_path_boundaries();
+    test_text_content_link_replacement();
 
     const auto interface = MAA_PROJECT_INTERFACE_NS::Parser::parse_interface(fixture_dir / "interface.json");
     require(interface.has_value() && interface->controller.size() == 2, "the EOF fixture should contain two controllers");
@@ -353,6 +502,70 @@ int main()
         "EOF during first-time setup should not create a configuration");
 
     std::filesystem::remove_all(user_dir);
+
+    for (const uint32_t window_id : { 0u, std::numeric_limits<uint32_t>::max() }) {
+        const auto resource_dir = unique_temp_directory();
+        const auto macos_user_dir = unique_temp_directory();
+        std::filesystem::create_directories(resource_dir);
+        std::filesystem::create_directories(macos_user_dir / "config");
+
+        {
+            std::ofstream interface_stream(resource_dir / "interface.json");
+            interface_stream << R"json(
+{
+    "interface_version": 2,
+    "controller": [ { "name": "macos-controller", "type": "MacOS" } ],
+    "resource": [ { "name": "default-resource", "path": [ "resource" ] } ],
+    "task": [ { "name": "main-task", "entry": "MainTask" } ],
+    "pretask": { "name": "prepare-window", "exec": "/bin/sh", "args": [ "-c", "echo run >> pretask-runs.txt" ] }
+}
+)json";
+        }
+        {
+            std::ofstream config_stream(macos_user_dir / "config/maa_pi_config.json");
+            config_stream << R"json({
+    "controller": { "name": "macos-controller" },
+    "resource": "default-resource",
+    "task": [ { "name": "main-task" } ],
+    "macos": { "window_id": )json"
+                          << window_id << R"json(, "title": ")json" << (window_id == 0 ? "" : "stale-window") << R"json(" }
+})json";
+        }
+
+        std::ifstream original_stream(macos_user_dir / "config/maa_pi_config.json");
+        const std::string original_config { std::istreambuf_iterator<char>(original_stream), std::istreambuf_iterator<char>() };
+        original_stream.close();
+
+        {
+            StreamRedirector redirector;
+            Interactor interactor(macos_user_dir);
+            require(interactor.load(resource_dir), "the macOS window fixture should load");
+            require(!interactor.run(), "an unresolved macOS window should not start a controller");
+            const bool prompted = redirector.output().str().find("Title regex:") != std::string::npos;
+#if defined(__APPLE__)
+            require(prompted, "a missing or stale macOS window ID should request window selection");
+#else
+            require(!prompted, "an unsupported macOS controller should not request window selection");
+#endif
+        }
+
+        std::ifstream saved_stream(macos_user_dir / "config/maa_pi_config.json");
+        const std::string saved_config { std::istreambuf_iterator<char>(saved_stream), std::istreambuf_iterator<char>() };
+        saved_stream.close();
+        require(saved_config == original_config, "failed window selection should not save a stale window ID");
+
+        std::ifstream pretask_stream(resource_dir / "pretask-runs.txt");
+        const std::string pretask_runs { std::istreambuf_iterator<char>(pretask_stream), std::istreambuf_iterator<char>() };
+        pretask_stream.close();
+#if defined(__APPLE__)
+        require(pretask_runs == "run\n", "macOS pretasks should run once before window selection");
+#else
+        require(pretask_runs.empty(), "an unsupported macOS controller should not run pretasks");
+#endif
+
+        std::filesystem::remove_all(resource_dir);
+        std::filesystem::remove_all(macos_user_dir);
+    }
 
     {
         const auto resource_dir = unique_temp_directory();
@@ -682,7 +895,7 @@ int main()
         }
 
         {
-            StreamRedirector redirector("7\n");
+            StreamRedirector redirector("8\n");
             Interactor interactor(user_dir);
             require(interactor.load(resource_dir), "the welcome fixture should load");
             require(interactor.interact(), "exiting after a welcome update should succeed");
@@ -697,7 +910,7 @@ int main()
             "welcome snapshots should match the shown announcement");
 
         {
-            StreamRedirector redirector("7\n");
+            StreamRedirector redirector("8\n");
             Interactor interactor(user_dir);
             require(interactor.load(resource_dir), "the persisted welcome fixture should reload");
             require(interactor.interact(), "exiting after an unchanged welcome should succeed");
@@ -1063,6 +1276,398 @@ int main()
 
         std::filesystem::remove_all(resource_dir);
         std::filesystem::remove(user_dir);
+    }
+
+    {
+        using namespace MAA_PROJECT_INTERFACE_NS;
+        const auto resource_dir = unique_temp_directory();
+        const auto ios_user_dir = unique_temp_directory();
+        std::filesystem::create_directories(resource_dir);
+        {
+            std::ofstream stream(resource_dir / "interface.json");
+            stream << R"json({
+                "interface_version": 2,
+                "controller": [{"name": "ios", "type": "IOS", "ios": {
+                    "udid": "test-iphone", "connection": "WiFi", "screencap": "Stream",
+                    "config": {"server_port": 17424, "wifi_address": "10.0.0.1"}
+                }}],
+                "resource": [{"name": "default", "path": ["resource"]}],
+                "task": [{"name": "capture", "entry": "Capture"}]
+            })json";
+        }
+        Configurator configurator;
+        require(configurator.load(resource_dir, ios_user_dir), "iOS project configuration should load");
+        auto& configuration = configurator.configuration();
+        configuration.controller.name = "ios";
+        configuration.resource = "default";
+        configuration.task.push_back({ "capture", { } });
+        require(configurator.check_configuration(), "iOS controller should be selected by name");
+        configuration.ios.screencap = "ScreenshotService";
+        const auto runtime = configurator.generate_runtime();
+        const auto* ios = runtime ? std::get_if<RuntimeParam::IOSParam>(&runtime->controller_param) : nullptr;
+        require(
+            ios && ios->udid == "test-iphone" && ios->connection == MaaIOSConnectionMethod_WiFi,
+            "iOS runtime should use project device defaults");
+        require(ios && ios->screencap == MaaIOSScreencapMethod_ScreenshotService, "saved iOS screencap choice should override the project");
+        require(ios && ios->config.find("17424") != std::string::npos, "iOS server configuration should reach the runtime");
+        configuration.ios.config = { { "max_fps", 15 } };
+        const auto merged_runtime = configurator.generate_runtime();
+        const auto* merged = merged_runtime ? std::get_if<RuntimeParam::IOSParam>(&merged_runtime->controller_param) : nullptr;
+        const auto merged_options = merged ? json::parse(merged->config) : std::nullopt;
+        require(
+            merged_options && merged_options->get("server_port", 0) == 17424 && merged_options->get("max_fps", 0) == 15,
+            "user fields must merge with project server settings");
+        configuration.ios.config = { };
+        configuration.ios.connection = "USB";
+        const auto usb_runtime = configurator.generate_runtime();
+        const auto* usb = usb_runtime ? std::get_if<RuntimeParam::IOSParam>(&usb_runtime->controller_param) : nullptr;
+        require(usb && usb->connection == MaaIOSConnectionMethod_USB, "saved USB connection should override project Wi-Fi");
+        const auto usb_options = usb ? json::parse(usb->config) : std::nullopt;
+        require(usb_options && !usb_options->contains("wifi_address"), "USB must ignore project Wi-Fi addresses");
+        configuration.ios.connection = "Auto";
+        const auto auto_runtime = configurator.generate_runtime();
+        const auto* automatic = auto_runtime ? std::get_if<RuntimeParam::IOSParam>(&auto_runtime->controller_param) : nullptr;
+        const auto auto_options = automatic ? json::parse(automatic->config) : std::nullopt;
+        require(
+            auto_options && auto_options->get("wifi_address", std::string()) == "10.0.0.1",
+            "Auto must preserve an explicit project Wi-Fi address");
+        for (const auto& address : { "10.0.0.99", "auto", "" }) {
+            configuration.ios.config = { { "wifi_address", address }, { "max_fps", 15 } };
+            const auto selected_runtime = configurator.generate_runtime();
+            const auto* selected = selected_runtime ? std::get_if<RuntimeParam::IOSParam>(&selected_runtime->controller_param) : nullptr;
+            const auto selected_options = selected ? json::parse(selected->config) : std::nullopt;
+            require(
+                selected && selected->connection == MaaIOSConnectionMethod_Auto && selected_options
+                    && selected_options->get("wifi_address", std::string("missing")) == address
+                    && selected_options->get("server_port", 0) == 17424 && selected_options->get("max_fps", 0) == 15,
+                "Auto must preserve explicit, discovery and empty Wi-Fi addresses alongside unrelated options");
+        }
+        configuration.ios.config = { };
+        configuration.ios.connection = "invalid";
+        require(!configurator.generate_runtime(), "unknown iOS transport must fail runtime generation");
+        configuration.ios.connection.clear();
+        configuration.ios.udid = "saved-iphone";
+        require(configurator.save(ios_user_dir), "iOS user configuration should save");
+        {
+            StreamRedirector redirector("1\n\n3\n10.0.0.99\n3\n8\n");
+            Interactor interactor(ios_user_dir);
+            require(interactor.load(resource_dir), "saved iOS configuration should load in the CLI");
+            require(interactor.interact(), "iOS device and screencap selection should complete");
+        }
+        auto saved = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        require(
+            saved && saved->ios.udid == "saved-iphone" && saved->ios.screencap == "Stream|ScreenshotService",
+            "iOS selection should preserve the UDID and save the combined screencap method");
+        require(saved && saved->ios.config.get("wifi_address", std::string()) == "10.0.0.99", "Wi-Fi selection should save its address");
+        {
+            StreamRedirector redirector("1\n\n1\n\n2\n8\n");
+            Interactor interactor(ios_user_dir);
+            require(interactor.load(resource_dir) && interactor.interact(), "switching from Wi-Fi to Auto should complete");
+        }
+        saved = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        require(
+            saved && saved->ios.connection == "Auto" && saved->ios.config.get("wifi_address", std::string()) == "10.0.0.99"
+                && saved->ios.config.get("server_port", 0) == 17424,
+            "Auto must preserve a supplied Wi-Fi address and server settings");
+        {
+            StreamRedirector redirector("1\n\n1\n-\n2\n8\n");
+            Interactor interactor(ios_user_dir);
+            require(interactor.load(resource_dir) && interactor.interact(), "clearing the Auto Wi-Fi address should complete");
+        }
+        saved = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        require(
+            saved && saved->ios.connection == "Auto" && saved->ios.config.get("wifi_address", std::string("missing")).empty()
+                && saved->ios.config.get("server_port", 0) == 17424,
+            "an explicitly empty address must override the project address without losing server settings");
+        Configurator search_fixture;
+        require(search_fixture.load(resource_dir, ios_user_dir), "saved iOS device selection fixture should load");
+        search_fixture.configuration().ios.config["server_port"] = -1;
+        require(search_fixture.save(ios_user_dir), "unavailable discovery endpoint should save for the offline menu test");
+        {
+            StreamRedirector redirector("1\n2\nother-iphone\n1\n\n2\n8\n");
+            Interactor interactor(ios_user_dir);
+            require(interactor.load(resource_dir) && interactor.interact(), "saved iOS devices should allow another discovery attempt");
+            require(
+                redirector.output().str().find("Searching USB and Wi-Fi iOS devices") != std::string::npos,
+                "Search devices must invoke discovery even when a UDID is already saved");
+        }
+        saved = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        require(saved && saved->ios.udid == "other-iphone", "failed discovery should allow entering a different UDID");
+        {
+            StreamRedirector redirector("1\n3\nmanual-iphone\n1\n\n2\n8\n");
+            Interactor interactor(ios_user_dir);
+            require(interactor.load(resource_dir) && interactor.interact(), "a saved device should allow direct manual replacement");
+            require(
+                redirector.output().str().find("Searching USB and Wi-Fi iOS devices") == std::string::npos,
+                "manual replacement must not require a discovery connection");
+        }
+        saved = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        require(saved && saved->ios.udid == "manual-iphone", "manual device selection should replace the saved UDID");
+        require(search_fixture.load(resource_dir, ios_user_dir), "discovery fixture should reload after selection");
+        search_fixture.configuration().ios.config["server_port"] = 17424;
+        require(search_fixture.save(ios_user_dir), "discovery fixture should restore the server port");
+        saved = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        {
+            StreamRedirector redirector("1\n");
+            Interactor interactor(ios_user_dir);
+            require(interactor.load(resource_dir), "iOS EOF fixture should load");
+            require(interactor.interact(), "EOF during iOS configuration should exit cleanly");
+            require(
+                redirector.output().str().find("Choose screencap method") == std::string::npos,
+                "EOF at the device menu should not advance to screencap selection");
+        }
+        const auto after_eof = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        require(after_eof && saved && after_eof->ios == saved->ios, "aborted iOS selection should not overwrite saved configuration");
+        Configurator first_writer, second_writer;
+        require(
+            first_writer.load(resource_dir, ios_user_dir) && second_writer.load(resource_dir, ios_user_dir),
+            "concurrent iOS configurations should load");
+        first_writer.configuration().ios.udid = "first-writer";
+        first_writer.configuration().ios.config["max_fps"] = 10;
+        second_writer.configuration().ios.screencap = "Stream";
+        second_writer.configuration().ios.config["hardware_decode"] = false;
+        require(first_writer.save(ios_user_dir) && second_writer.save(ios_user_dir), "independent iOS edits should save");
+        const auto combined = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        require(
+            combined && combined->ios.udid == "first-writer" && combined->ios.screencap == "Stream"
+                && combined->ios.config.get("max_fps", 0) == 10 && combined->ios.config.contains("hardware_decode"),
+            "concurrent writers must preserve independent iOS fields and config keys");
+
+        std::filesystem::create_directories(resource_dir);
+        {
+            std::ofstream stream(resource_dir / "interface.json");
+            stream << R"json({
+                "interface_version": 2,
+                "controller": [
+                    {"name": "ios", "type": "IOS", "ios": {"udid": "phone-a"}},
+                    {"name": "second", "type": "IOS", "ios": {
+                        "udid": "phone-b", "connection": "USB", "screencap": "ScreenshotService",
+                        "config": {"server_port": 17425}
+                    }}
+                ],
+                "resource": [{"name": "default", "path": ["resource"]}],
+                "task": [{"name": "capture", "entry": "Capture"}]
+            })json";
+        }
+        {
+            StreamRedirector redirector("1\n2\n\n\n\n8\n");
+            Interactor interactor(ios_user_dir);
+            require(interactor.load(resource_dir) && interactor.interact(), "switching iOS controllers should complete");
+        }
+        const auto second = Parser::parse_config(ios_user_dir / "config/maa_pi_config.json");
+        require(
+            second && second->controller.name == "second" && second->ios.udid == "phone-b" && second->ios.connection == "USB"
+                && second->ios.screencap == "ScreenshotService" && second->ios.config.get("server_port", 0) == 17425,
+            "new controller must use its own device, settings and default menu choices");
+        std::filesystem::remove_all(resource_dir);
+        std::filesystem::remove_all(ios_user_dir);
+    }
+
+    {
+        const auto resource_dir = unique_temp_directory();
+        const auto user_dir = unique_temp_directory();
+        std::filesystem::create_directories(resource_dir);
+        std::filesystem::create_directories(user_dir / "config");
+
+        {
+            std::ofstream interface_stream(resource_dir / "interface.json");
+            interface_stream << R"json(
+{
+    "interface_version": 2,
+    "controller": [ { "name": "adb-controller", "type": "Adb" } ],
+    "resource": [ { "name": "default-resource", "path": [ "resource" ] } ],
+    "task": [
+        {
+            "name": "editable-task",
+            "entry": "EditableTask",
+            "option": [ "mode", "flag", "enabled", "standalone" ]
+        }
+    ],
+    "option": {
+        "mode": {
+            "type": "select",
+            "default_case": "off",
+            "cases": [ { "name": "on", "option": [ "nested-parent" ] }, { "name": "off" } ]
+        },
+        "nested-parent": {
+            "type": "select",
+            "default_case": "off",
+            "cases": [ { "name": "on", "option": [ "nested-a", "nested-b" ] }, { "name": "off" } ]
+        },
+        "nested-a": {
+            "type": "input",
+            "inputs": [ { "name": "value", "default": "a-default" } ]
+        },
+        "nested-b": {
+            "type": "input",
+            "inputs": [ { "name": "value", "default": "b-default" } ]
+        },
+        "flag": {
+            "type": "checkbox",
+            "default_case": [ "alpha" ],
+            "min_count": 1,
+            "max_count": 2,
+            "cases": [ { "name": "alpha" }, { "name": "beta" } ]
+        },
+        "enabled": {
+            "type": "switch",
+            "default_case": "No",
+            "cases": [ { "name": "Yes" }, { "name": "No" } ]
+        },
+        "standalone": {
+            "type": "input",
+            "inputs": [ { "name": "value", "default": "standalone-default" } ]
+        }
+    }
+}
+)json";
+        }
+
+        {
+            std::ofstream config_stream(user_dir / "config" / "maa_pi_config.json");
+            config_stream << R"json(
+{
+    "controller": { "name": "adb-controller" },
+    "resource": "default-resource",
+    "task": [
+        {
+            "name": "editable-task",
+            "option": [
+                { "name": "mode", "value": "on" },
+                { "name": "nested-parent", "value": "on" },
+                { "name": "nested-a", "inputs": { "value": "old-a" } },
+                { "name": "nested-b", "inputs": { "value": "old-b" } },
+                { "name": "flag", "values": [ "beta" ] },
+                { "name": "enabled", "value": "Yes" },
+                { "name": "standalone", "inputs": { "value": "old-standalone" } }
+            ]
+        }
+    ]
+}
+)json";
+        }
+
+        {
+            StreamRedirector redirector("4\n1\n1\n\n\n\n\n3\n\n5\n\n6\n\n7\n\n0\n0\n8\n");
+            Interactor interactor(user_dir);
+            require(interactor.load(resource_dir), "the editable task fixture should load");
+            const bool completed = interactor.interact();
+            if (!completed) {
+                std::cerr << redirector.output().str();
+            }
+            require(completed, "editing task options should complete");
+        }
+
+        const auto saved_config = MAA_PROJECT_INTERFACE_NS::Parser::parse_config(user_dir / "config" / "maa_pi_config.json");
+        require(saved_config.has_value(), "the edited task configuration should be saved");
+        if (saved_config && saved_config->task.size() == 1) {
+            const auto& options = saved_config->task.front().option;
+            std::vector<std::string> names;
+            names.reserve(options.size());
+            for (const auto& option : options) {
+                names.emplace_back(option.name);
+            }
+            require(
+                names == std::vector<std::string> { "mode", "nested-parent", "nested-a", "nested-b", "flag", "enabled", "standalone" },
+                "editing nested options should preserve sibling options and their order");
+
+            if (options.size() == 7) {
+                require(options.at(0).value == "on", "editing a select with Enter should retain its configured value");
+                require(options.at(1).value == "on", "editing a nested select with Enter should retain its configured value");
+                require(
+                    options.at(2).inputs.at("value") == "old-a" && options.at(3).inputs.at("value") == "old-b",
+                    "editing a nested Input with Enter should retain its configured value");
+                require(
+                    options.at(4).values == std::vector<std::string> { "beta" },
+                    "editing a checkbox with Enter should retain its configured selection");
+                require(options.at(5).value == "Yes", "editing a switch with Enter should retain its configured value");
+                require(
+                    options.at(6).inputs.at("value") == "old-standalone",
+                    "editing a standalone Input should retain its configured value");
+            }
+        }
+
+        {
+            StreamRedirector redirector("4\n1\n2\n2\n0\n0\n8\n");
+            Interactor interactor(user_dir);
+            require(interactor.load(resource_dir), "the edited task fixture should reload");
+            const bool completed = interactor.interact();
+            if (!completed) {
+                std::cerr << redirector.output().str();
+            }
+            require(completed, "switching an edited option branch should complete");
+        }
+
+        const auto branch_changed_config = MAA_PROJECT_INTERFACE_NS::Parser::parse_config(user_dir / "config" / "maa_pi_config.json");
+        require(branch_changed_config.has_value(), "the branch-changed task configuration should be saved");
+        if (branch_changed_config && branch_changed_config->task.size() == 1) {
+            const auto& options = branch_changed_config->task.front().option;
+            std::vector<std::string> names;
+            names.reserve(options.size());
+            for (const auto& option : options) {
+                names.emplace_back(option.name);
+            }
+            require(
+                names == std::vector<std::string> { "mode", "nested-parent", "flag", "enabled", "standalone" },
+                "switching a parent option should replace its subtree without removing later siblings");
+
+            if (options.size() == 5) {
+                require(options.at(0).value == "on", "switching a nested parent should not change its active parent");
+                require(options.at(1).value == "off", "switching a nested parent should store the new branch");
+                require(
+                    options.at(2).values == std::vector<std::string> { "beta" } && options.at(3).value == "Yes"
+                        && options.at(4).inputs.at("value") == "old-standalone",
+                    "switching a parent option should retain later configured options");
+            }
+        }
+
+        std::filesystem::remove_all(resource_dir);
+        std::filesystem::remove_all(user_dir);
+    }
+
+    {
+        const auto resource_dir = unique_temp_directory();
+        const auto user_dir = unique_temp_directory();
+        std::filesystem::create_directories(resource_dir);
+        std::filesystem::create_directories(user_dir / "config");
+        {
+            std::ofstream out(resource_dir / "interface.json");
+            out << R"json({
+                "interface_version": 2,
+                "controller": [{"name":"controller","type":"Adb"}],
+                "resource": [{"name":"resource","path":["resource"]}],
+                "task": [{"name":"task","entry":"Main","option":["parent","new-option"]}],
+                "option": {
+                    "parent":{"type":"select","default_case":"on","cases":[{"name":"on","option":["shortcut"]}]},
+                    "shortcut":{"type":"hotkey","hotkeys":[{"name":"combo","default":"Ctrl+E"}]},
+                    "new-option":{"type":"input","inputs":[{"name":"value","default":"default"}]}
+                }
+            })json";
+        }
+        {
+            std::ofstream out(user_dir / "config/maa_pi_config.json");
+            out << R"json({"controller":{"name":"controller"},"resource":"resource","task":[{"name":"task","option":[
+                {"name":"parent","value":"on"},{"name":"shortcut","hotkeys":{"combo":"Ctrl+F"}}
+            ]}]})json";
+        }
+        {
+            // Configure the newly declared option, keep the parent and hotkey, then edit the new value and encounter EOF.
+            StreamRedirector redirector("4\n1\nconfigured\n1\n\n\n2\n\n3\nupdated\n");
+            Interactor interactor(user_dir);
+            require(interactor.load(resource_dir) && interactor.interact(), "editing and input interruption should complete");
+            require(redirector.output().str().find("combo=Ctrl+F") != std::string::npos, "the edit list should display saved hotkeys");
+        }
+        const auto saved = MAA_PROJECT_INTERFACE_NS::Parser::parse_config(user_dir / "config/maa_pi_config.json");
+        require(
+            saved && saved->task.size() == 1 && saved->task.front().option.size() == 3,
+            "missing options should be configured and saved");
+        if (saved && saved->task.size() == 1 && saved->task.front().option.size() == 3) {
+            const auto& options = saved->task.front().option;
+            require(options[1].hotkeys.at("combo") == "Ctrl+F", "editing a parent or hotkey should preserve the saved hotkey");
+            require(options[2].inputs.at("value") == "updated", "a completed edit should survive a subsequent EOF");
+        }
+        std::filesystem::remove_all(resource_dir);
+        std::filesystem::remove_all(user_dir);
     }
 
     if (failures != 0) {

@@ -11,6 +11,14 @@
 #include "MaaUtils/Platform.h"
 
 #ifdef _WIN32
+namespace
+{
+bool has_invalid_code_page_mapping(std::wstring_view wide)
+{
+    return std::ranges::any_of(wide, [](wchar_t c) { return c == 0xFFFD || (c >= 0xF8F0 && c <= 0xF8FF); });
+}
+}
+
 std::string code_page_to_utf8(std::string_view bytes, unsigned int code_page)
 {
     if (code_page == CP_UTF8) {
@@ -36,11 +44,8 @@ std::string code_page_to_utf8(std::string_view bytes, unsigned int code_page)
         return std::string(bytes);
     }
 
-    if (flags == 0) {
-        const bool best_fit = std::ranges::any_of(wbuf, [](wchar_t c) { return c == 0xFFFD || (c >= 0xE000 && c <= 0xF8FF); });
-        if (best_fit) {
-            return std::string(bytes);
-        }
+    if (flags == 0 && has_invalid_code_page_mapping(wbuf)) {
+        return std::string(bytes);
     }
 
     const int wbuf_size = static_cast<int>(wbuf.size());
