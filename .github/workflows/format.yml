@@ -16,13 +16,14 @@ concurrency:
 
 jobs:
     clang-format:
-        runs-on: macos-latest
+        runs-on: ubuntu-24.04
         steps:
             - uses: actions/checkout@v7
 
             - name: Install clang-format
+              shell: bash
               run: |
-                  brew install clang-format
+                  python3 -m pip install --break-system-packages clang-format==23.1.5
                   clang-format --version
 
             - name: Format sources
@@ -58,10 +59,7 @@ jobs:
                   fi
 
             - name: Upload formatting patch
-              if: >-
-                failure() &&
-                steps.format.outputs.changed == 'true' &&
-                steps.format.conclusion == 'failure'
+              if: failure() && steps.format.outputs.changed == 'true'
               uses: actions/upload-artifact@v4
               with:
                   name: clang-format.patch
